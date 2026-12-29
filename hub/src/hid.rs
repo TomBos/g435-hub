@@ -34,15 +34,6 @@ pub enum DongleKind {
     Adf,
 }
 
-impl DongleKind {
-    pub const fn pid_str(self) -> &'static str {
-        match self {
-            DongleKind::Acb => "046D:0ACB",
-            DongleKind::Adf => "046D:0ADF",
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum Error {
     NotFound,
@@ -442,7 +433,7 @@ fn read_battery_once() -> Result<u16> {
         DongleKind::Adf => dongle.read_battery_adf(),
         DongleKind::Acb => {
             dongle.bridge(&ENTER_BOOTLOADER, &[])?;
-            let mut s = Session(&mut dongle);
+            let s = Session(&mut dongle);
             s.0.drain()?;
             let connected = s.0.query(CAT_WIRELESS, 1, &[GET_CONNECT], |b| parse_remote(b, GET_CONNECT))?;
             if connected == Some(0) {
@@ -471,10 +462,6 @@ fn median(v: &mut [u16]) -> Option<u16> {
 /// Донгл подключён к USB (без обмена с устройством).
 pub fn dongle_present() -> bool {
     find_vendor_path().is_some()
-}
-
-pub fn dongle_kind() -> Option<DongleKind> {
-    find_vendor_path().map(|(_, k)| k)
 }
 
 #[cfg(test)]
