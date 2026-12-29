@@ -300,11 +300,6 @@ impl Dongle {
         }
     }
 
-    fn open() -> Result<Self> {
-        let (path, kind) = find_vendor_path().ok_or(Error::NotFound)?;
-        Self::open_path(&path, kind)
-    }
-
     fn read_input_into(&self, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
         let mut ov = OVERLAPPED { hEvent: self.event, ..Default::default() };
         let mut n = 0u32;
