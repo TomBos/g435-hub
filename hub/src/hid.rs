@@ -17,6 +17,8 @@ use windows::core::PCWSTR;
 const REPORT_ID: u8 = 6;
 const FEATURE_LEN: usize = 64;
 const INPUT_LEN: usize = 8;
+const ADF_REPORT_LEN: usize = 65;
+const ADF_INPUT_LEN: usize = 65;
 const ENTER_BOOTLOADER: [u8; 2] = [0x01, 0x03];
 const EXIT_BOOTLOADER: [u8; 2] = [0x08, 0x03];
 const SEND_COMMAND: [u8; 2] = [0x04, 0x03];
@@ -25,6 +27,21 @@ const CAT_WIRELESS: u8 = 0x0e;
 const GET_MODE: u8 = 0xe0;
 const SET_MODE: u8 = 0xe1;
 const GET_CONNECT: u8 = 0xe3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DongleKind {
+    Acb,
+    Adf,
+}
+
+impl DongleKind {
+    pub const fn pid_str(self) -> &'static str {
+        match self {
+            DongleKind::Acb => "046D:0ACB",
+            DongleKind::Adf => "046D:0ADF",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -122,8 +139,33 @@ fn parse_battery(buf: &[u8]) -> Option<u16> {
     })
 }
 
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+fn build_holtek_frame(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_REPORT_LEN] {
+    let mut out = [0u8; ADF_REPORT_LEN];
+    let frame = &mut out[1..];
+    frame[0] = 0x00;
+    frame[1] = hid_cmd;
+    frame[2] = payload.len().min(frame.len() - 5) as u8;
+    let n = frame[2] as usize;
+    frame[5..5 + n].copy_from_slice(&payload[..n]);
+    let [lo, hi] = crc16_xmodem(frame).to_le_bytes();
+    frame[3] = lo;
+    frame[4] = hi;
+    out
+}
+
 /// Путь к коллекции FFC0 донгла 0ACB (на Windows каждая TLC — отдельный путь).
-fn find_vendor_path() -> Option<Vec<u16>> {
+fn find_vendor_path() -> Option<(Vec<u16>, DongleKind)> {
     unsafe {
         let guid = HidD_GetHidGuid();
         let info =
@@ -148,9 +190,14 @@ fn find_vendor_path() -> Option<Vec<u16>> {
             let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
             let len = (0..).take_while(|&i| *path_ptr.add(i) != 0).count();
             let path: Vec<u16> = std::slice::from_raw_parts(path_ptr, len + 1).to_vec();
-            if !String::from_utf16_lossy(&path).to_lowercase().contains("vid_046d&pid_0acb") {
+            let lower = String::from_utf16_lossy(&path).to_lowercase();
+            let (kind, expected_page) = if lower.contains("vid_046d&pid_0acb") {
+                (DongleKind::Acb, 0xffc0)
+            } else if lower.contains("vid_046d&pid_0adf") {
+                (DongleKind::Adf, 0xff00)
+            } else {
                 continue;
-            }
+            };
             let Ok(h) = CreateFileW(
                 PCWSTR(path.as_ptr()),
                 0,
@@ -169,8 +216,8 @@ fn find_vendor_path() -> Option<Vec<u16>> {
                 let _ = HidD_FreePreparsedData(ppd);
             }
             let _ = CloseHandle(h);
-            if ok && caps.UsagePage == 0xffc0 {
-                found = Some(path);
+            if ok && caps.UsagePage == expected_page {
+                found = Some((path, kind));
                 break;
             }
         }
@@ -183,6 +230,7 @@ struct Dongle {
     handle: HANDLE,
     event: HANDLE,
     seq: u8,
+    kind: DongleKind,
 }
 
 impl Drop for Dongle {
@@ -196,7 +244,7 @@ impl Drop for Dongle {
 
 impl Dongle {
     fn open() -> Result<Self> {
-        let path = find_vendor_path().ok_or(Error::NotFound)?;
+        let (path, kind) = find_vendor_path().ok_or(Error::NotFound)?;
         unsafe {
             let handle = CreateFileW(
                 PCWSTR(path.as_ptr()),
@@ -208,16 +256,16 @@ impl Dongle {
                 None,
             )?;
             let event = CreateEventW(None, true, false, PCWSTR::null())?;
-            Ok(Dongle { handle, event, seq: 1 })
+            Ok(Dongle { handle, event, seq: 1, kind })
         }
     }
 
-    fn read_input(&self, timeout_ms: u32) -> Option<[u8; INPUT_LEN]> {
-        let mut buf = [0u8; INPUT_LEN];
+    fn read_input_into(&self, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
         let mut ov = OVERLAPPED { hEvent: self.event, ..Default::default() };
         let mut n = 0u32;
         unsafe {
-            if ReadFile(self.handle, Some(&mut buf), None, Some(&mut ov)).is_err() {
+            let _ = ResetEvent(self.event);
+            if ReadFile(self.handle, Some(buf), None, Some(&mut ov)).is_err() {
                 if GetLastError() != ERROR_IO_PENDING {
                     return None;
                 }
@@ -229,7 +277,33 @@ impl Dongle {
             }
             GetOverlappedResult(self.handle, &ov, &mut n, true).ok()?;
         }
+        Some(n as usize)
+    }
+
+    fn read_input(&self, timeout_ms: u32) -> Option<[u8; INPUT_LEN]> {
+        let mut buf = [0u8; INPUT_LEN];
+        self.read_input_into(&mut buf, timeout_ms)?;
         Some(buf)
+    }
+
+    fn write_output(&self, report: &[u8], timeout_ms: u32) -> Result<()> {
+        let mut ov = OVERLAPPED { hEvent: self.event, ..Default::default() };
+        let mut n = 0u32;
+        unsafe {
+            let _ = ResetEvent(self.event);
+            if WriteFile(self.handle, Some(report), None, Some(&mut ov)).is_err() {
+                if GetLastError() != ERROR_IO_PENDING {
+                    return Err(windows::core::Error::from_thread().into());
+                }
+                if WaitForSingleObject(self.event, timeout_ms) != WAIT_OBJECT_0 {
+                    let _ = CancelIo(self.handle);
+                    let _ = GetOverlappedResult(self.handle, &ov, &mut n, true);
+                    return Err(Error::NoReply);
+                }
+            }
+            GetOverlappedResult(self.handle, &ov, &mut n, true)?;
+        }
+        Ok(())
     }
 
     /// Feature-отчёт мосту, затем ACK на input endpoint (кнопки громкости пропускаются).
@@ -300,14 +374,51 @@ impl Dongle {
         }
         Ok(None)
     }
+
+    fn read_battery_adf(&self) -> Result<u16> {
+        let send_pa = |cmd: &[u8]| -> Result<()> {
+            let mut pkt = Vec::with_capacity(2 + cmd.len());
+            pkt.extend_from_slice(b"PA");
+            pkt.extend_from_slice(cmd);
+            self.write_output(&build_holtek_frame(0x80, &pkt), 500)
+        };
+
+        self.write_output(&build_holtek_frame(0x85, &[0x01]), 500)?;
+        send_pa(&[SET_MODE, 0x01])?;
+        send_pa(&[0x31])?;
+
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let mut mv = None;
+        let mut buf = [0u8; ADF_INPUT_LEN];
+        while Instant::now() < deadline {
+            if let Some(n) = self.read_input_into(&mut buf, 100) {
+                let slice = &buf[..n.min(buf.len())];
+                if let Some(pos) = slice.windows(2).position(|w| w == b"PI") {
+                    let tail = &slice[pos + 2..];
+                    if tail.len() >= 2 {
+                        let val = u16::from_le_bytes([tail[0], tail[1]]);
+                        if (2500..=4600).contains(&val) {
+                            mv = Some(val);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = send_pa(&[SET_MODE, 0x00]);
+        mv.ok_or(Error::NoReply)
+    }
 }
 
 /// Режим моста всегда закрывается, даже при ошибке.
-struct Session(Dongle);
+struct Session<'a>(&'a mut Dongle);
 
-impl Drop for Session {
+impl Drop for Session<'_> {
     fn drop(&mut self) {
-        let _ = self.0.bridge(&EXIT_BOOTLOADER, &[]);
+        if self.0.kind == DongleKind::Acb {
+            let _ = self.0.bridge(&EXIT_BOOTLOADER, &[]);
+        }
     }
 }
 
@@ -326,25 +437,30 @@ pub fn read_battery() -> Result<u16> {
 /// Полное чтение: связь, режим (при необходимости ставится 1), три замера напряжения
 /// за один сеанс моста; возвращается медиана — одиночный замер шумит на десятки мВ.
 fn read_battery_once() -> Result<u16> {
-    let dongle = Dongle::open()?;
-    dongle.bridge(&ENTER_BOOTLOADER, &[])?;
-    let mut s = Session(dongle);
-    s.0.drain()?;
-    let connected = s.0.query(CAT_WIRELESS, 1, &[GET_CONNECT], |b| parse_remote(b, GET_CONNECT))?;
-    if connected == Some(0) {
-        return Err(Error::HeadsetOff);
-    }
-    let mode = s.0.query(CAT_WIRELESS, 1, &[GET_MODE], |b| parse_remote(b, GET_MODE))?;
-    if mode != Some(1) {
-        s.0.query(CAT_WIRELESS, 2, &[SET_MODE, 0x01], |_| Some(()))?;
-    }
-    let mut samples = Vec::with_capacity(3);
-    for _ in 0..3 {
-        if let Some(mv) = s.0.query(CAT_OTA, 1, &[0x00, 0x31], parse_battery)? {
-            samples.push(mv);
+    let mut dongle = Dongle::open()?;
+    match dongle.kind {
+        DongleKind::Adf => dongle.read_battery_adf(),
+        DongleKind::Acb => {
+            dongle.bridge(&ENTER_BOOTLOADER, &[])?;
+            let mut s = Session(&mut dongle);
+            s.0.drain()?;
+            let connected = s.0.query(CAT_WIRELESS, 1, &[GET_CONNECT], |b| parse_remote(b, GET_CONNECT))?;
+            if connected == Some(0) {
+                return Err(Error::HeadsetOff);
+            }
+            let mode = s.0.query(CAT_WIRELESS, 1, &[GET_MODE], |b| parse_remote(b, GET_MODE))?;
+            if mode != Some(1) {
+                s.0.query(CAT_WIRELESS, 2, &[SET_MODE, 0x01], |_| Some(()))?;
+            }
+            let mut samples = Vec::with_capacity(3);
+            for _ in 0..3 {
+                if let Some(mv) = s.0.query(CAT_OTA, 1, &[0x00, 0x31], parse_battery)? {
+                    samples.push(mv);
+                }
+            }
+            median(&mut samples).ok_or(Error::NoReply)
         }
     }
-    median(&mut samples).ok_or(Error::NoReply)
 }
 
 fn median(v: &mut [u16]) -> Option<u16> {
@@ -355,6 +471,10 @@ fn median(v: &mut [u16]) -> Option<u16> {
 /// Донгл подключён к USB (без обмена с устройством).
 pub fn dongle_present() -> bool {
     find_vendor_path().is_some()
+}
+
+pub fn dongle_kind() -> Option<DongleKind> {
+    find_vendor_path().map(|(_, k)| k)
 }
 
 #[cfg(test)]
@@ -382,5 +502,16 @@ mod tests {
         assert_eq!(millivolts_to_percent(3600), 7);
         assert_eq!(millivolts_to_percent(3321), 0);
         assert_eq!(millivolts_to_percent(3300), 0);
+    }
+
+    #[test]
+    fn holtek_frame_crc_roundtrip() {
+        let report = build_holtek_frame(0x85, &[0x01]);
+        let mut frame = [0u8; 64];
+        frame.copy_from_slice(&report[1..]);
+        let crc = u16::from_le_bytes([frame[3], frame[4]]);
+        frame[3] = 0;
+        frame[4] = 0;
+        assert_eq!(crc, crc16_xmodem(&frame));
     }
 }
