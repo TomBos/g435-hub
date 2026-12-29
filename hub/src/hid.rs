@@ -357,12 +357,6 @@ impl Dongle {
         ok.then_some(buf)
     }
 
-    fn try_get_feature(&self, len: usize) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; len.max(2)];
-        let ok = unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
-        ok.then_some(buf)
-    }
-
     /// Feature-отчёт мосту, затем ACK на input endpoint (кнопки громкости пропускаются).
     fn bridge(&self, op: &[u8; 2], body: &[u8]) -> Result<u8> {
         let mut report = [0u8; FEATURE_LEN];
@@ -444,121 +438,103 @@ impl Dongle {
         })
     }
 
-    fn probe_adf_candidate(&self, idx: usize, caps: &HIDP_CAPS, raw_64: bool) -> Option<u16> {
-        let mode_tag = if raw_64 { "raw64" } else { "rep65" };
+    fn probe_adf_candidate(&self, idx: usize, caps: &HIDP_CAPS) -> Option<u16> {
         let send_pa = |label: &str, cmd: &[u8]| -> Result<()> {
             let mut pkt = Vec::with_capacity(2 + cmd.len());
             pkt.extend_from_slice(b"PA");
             pkt.extend_from_slice(cmd);
-            let res = if raw_64 {
-                let frame = build_holtek_frame_raw(0x80, &pkt);
-                self.write_output(&frame, 500)
-            } else {
-                let frame = build_holtek_frame(0x80, &pkt);
-                self.write_output(&frame, 500)
-            };
-            match &res {
-                Ok(()) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX {label} ok")),
-                Err(e) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX {label} err={e}")),
+            let frame = build_holtek_frame(0x80, &pkt);
+            match self.write_output(&frame, 500) {
+                Ok(()) => {
+                    log_adf_probe(&format!("cand#{idx} rep65 TX {label} ok"));
+                    Ok(())
+                }
+                Err(e) => {
+                    log_adf_probe(&format!("cand#{idx} rep65 TX {label} err={e}"));
+                    Err(e)
+                }
             }
-            res
         };
 
-        let init_res = if raw_64 {
-            self.write_output(&build_holtek_frame_raw(0x85, &[0x01]), 500)
-        } else {
-            self.write_output(&build_holtek_frame(0x85, &[0x01]), 500)
-        };
-        match &init_res {
-            Ok(()) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX init_85 ok")),
-            Err(e) => {
-                log_adf_probe(&format!("cand#{idx} {mode_tag} TX init_85 err={e}"));
-                return None;
-            }
+        let init_frame = build_holtek_frame(0x85, &[0x01]);
+        if let Err(e) = self.write_output(&init_frame, 500) {
+            log_adf_probe(&format!("cand#{idx} rep65 TX init_85 err={e}"));
+            return None;
         }
+        log_adf_probe(&format!("cand#{idx} rep65 TX init_85 ok"));
+
         if send_pa("mode_on", &[SET_MODE, 0x01]).is_err() {
             return None;
         }
-        if send_pa("req_bat", &[0x31]).is_err() {
-            let _ = send_pa("mode_off", &[SET_MODE, 0x00]);
-            return None;
-        }
 
-        let in_len = (caps.InputReportByteLength as usize).clamp(ADF_INPUT_LEN, 128);
-        let feat_len = caps.FeatureReportByteLength as usize;
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        let mut mv = None;
-        let mut buf = vec![0u8; in_len];
-        let mut pkt_count = 0usize;
+        let mv = if send_pa("req_bat", &[0x31]).is_err() {
+            None
+        } else {
+            std::thread::sleep(Duration::from_millis(150));
 
-        while Instant::now() < deadline {
-            if let Some(n) = self.read_input_into(&mut buf, 120) {
-                let slice = &buf[..n.min(buf.len())];
-                pkt_count += 1;
-                if pkt_count <= 24 {
-                    log_adf_probe(&format!("cand#{idx} {mode_tag} RX#{pkt_count} n={n} hex={}", fmt_hex(slice)));
+            let in_len = (caps.InputReportByteLength as usize).clamp(ADF_INPUT_LEN, 128);
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut found = None;
+            let mut buf = vec![0u8; in_len];
+            let mut pkt_count = 0usize;
+            let mut inrep_count = 0usize;
+
+            while Instant::now() < deadline {
+                if let Some(n) = self.read_input_into(&mut buf, 120) {
+                    let slice = &buf[..n.min(buf.len())];
+                    pkt_count += 1;
+                    if pkt_count <= 24 {
+                        log_adf_probe(&format!("cand#{idx} rep65 RX#{pkt_count} n={n} hex={}", fmt_hex(slice)));
+                    }
+                    if let Some(val) = Self::parse_adf_mv(slice) {
+                        found = Some(val);
+                        break;
+                    }
                 }
-                if let Some(val) = Self::parse_adf_mv(slice) {
-                    mv = Some(val);
-                    break;
+                if let Some(ir) = self.try_get_input_report(in_len)
+                    && ir.iter().any(|&b| b != 0)
+                {
+                    inrep_count += 1;
+                    if inrep_count <= 24 {
+                        log_adf_probe(&format!("cand#{idx} rep65 INREP#{inrep_count} hex={}", fmt_hex(&ir)));
+                    }
+                    if let Some(val) = Self::parse_adf_mv(&ir) {
+                        found = Some(val);
+                        break;
+                    }
                 }
             }
-            if let Some(ir) = self.try_get_input_report(in_len)
-                && ir.iter().any(|&b| b != 0)
-            {
-                log_adf_probe(&format!("cand#{idx} {mode_tag} INREP hex={}", fmt_hex(&ir)));
-                if let Some(val) = Self::parse_adf_mv(&ir) {
-                    mv = Some(val);
-                    break;
-                }
-            }
-            if feat_len > 0
-                && let Some(fr) = self.try_get_feature(feat_len)
-                && fr.iter().any(|&b| b != 0)
-            {
-                log_adf_probe(&format!("cand#{idx} {mode_tag} FEAT hex={}", fmt_hex(&fr)));
-                if let Some(val) = Self::parse_adf_mv(&fr) {
-                    mv = Some(val);
-                    break;
-                }
-            }
-        }
+            log_adf_probe(&format!("cand#{idx} rep65 end pkts={pkt_count} inreps={inrep_count} mv={found:?}"));
+            found
+        };
 
         let _ = send_pa("mode_off", &[SET_MODE, 0x00]);
-        log_adf_probe(&format!("cand#{idx} {mode_tag} end pkts={pkt_count} mv={mv:?}"));
         mv
     }
+}
 
-    fn read_battery_adf(&self) -> Result<u16> {
-        log_adf_probe("=== ADF probe start ===");
-        let candidates: Vec<VendorCandidate> = find_all_vendor_paths()
-            .into_iter()
-            .filter(|c| c.kind == DongleKind::Adf)
-            .collect();
-        log_adf_probe(&format!("ADF candidates={}", candidates.len()));
+fn read_battery_adf_candidates(candidates: &[VendorCandidate]) -> Result<u16> {
+    log_adf_probe("=== ADF probe start ===");
+    log_adf_probe(&format!("ADF candidates={}", candidates.len()));
 
-        for (idx, cand) in candidates.iter().enumerate() {
-            log_adf_probe(&format!(
-                "cand#{idx} page=0x{:x} usage=0x{:x} in={} out={} feat={}",
-                cand.caps.UsagePage,
-                cand.caps.Usage,
-                cand.caps.InputReportByteLength,
-                cand.caps.OutputReportByteLength,
-                cand.caps.FeatureReportByteLength
-            ));
-            let Ok(dev) = Self::open_path(&cand.path, cand.kind) else {
-                log_adf_probe(&format!("cand#{idx} open_path failed"));
-                continue;
-            };
-            if let Some(mv) = dev.probe_adf_candidate(idx, &cand.caps, true) {
-                return Ok(mv);
-            }
-            if let Some(mv) = dev.probe_adf_candidate(idx, &cand.caps, false) {
-                return Ok(mv);
-            }
+    for (idx, cand) in candidates.iter().enumerate() {
+        log_adf_probe(&format!(
+            "cand#{idx} page=0x{:x} usage=0x{:x} in={} out={} feat={}",
+            cand.caps.UsagePage,
+            cand.caps.Usage,
+            cand.caps.InputReportByteLength,
+            cand.caps.OutputReportByteLength,
+            cand.caps.FeatureReportByteLength
+        ));
+        let Ok(dev) = Dongle::open_path(&cand.path, cand.kind) else {
+            log_adf_probe(&format!("cand#{idx} open_path failed"));
+            continue;
+        };
+        if let Some(mv) = dev.probe_adf_candidate(idx, &cand.caps) {
+            return Ok(mv);
         }
-        Err(Error::NoReply)
     }
+    Err(Error::NoReply)
 }
 
 /// Режим моста всегда закрывается, даже при ошибке.
@@ -587,10 +563,16 @@ pub fn read_battery() -> Result<u16> {
 /// Полное чтение: связь, режим (при необходимости ставится 1), три замера напряжения
 /// за один сеанс моста; возвращается медиана — одиночный замер шумит на десятки мВ.
 fn read_battery_once() -> Result<u16> {
-    let mut dongle = Dongle::open()?;
-    match dongle.kind {
-        DongleKind::Adf => dongle.read_battery_adf(),
+    let candidates = find_all_vendor_paths();
+    let first = candidates.first().ok_or(Error::NotFound)?;
+    match first.kind {
+        DongleKind::Adf => {
+            let adf_candidates: Vec<VendorCandidate> =
+                candidates.into_iter().filter(|c| c.kind == DongleKind::Adf).collect();
+            read_battery_adf_candidates(&adf_candidates)
+        }
         DongleKind::Acb => {
+            let mut dongle = Dongle::open_path(&first.path, first.kind)?;
             dongle.bridge(&ENTER_BOOTLOADER, &[])?;
             let s = Session(&mut dongle);
             s.0.drain()?;
