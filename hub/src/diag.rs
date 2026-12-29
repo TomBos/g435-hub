@@ -1,7 +1,7 @@
 //! Text for bug reports: versions, dongle state, recent readings. Contains no personal data:
 //! no user name, no paths, no device serial numbers.
 
-use crate::hid::{self, DongleKind};
+use crate::hid;
 use crate::worker::State;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
