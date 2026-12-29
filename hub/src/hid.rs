@@ -1,11 +1,14 @@
-//! HID-обмен с донглом G435 046D:0ACB: vendor collection FFC0, report 6.
+//! HID-обмен с донглом G435 046D:0ACB (FFC0, report 6) и 046D:0ADF (FF00, Holtek bridge).
 //!
 //! Протокол из deddroid/logitech-g435-battery (MIT) и исследования endes; тот же,
 //! что в scripts/battery.py и docs/battery.md. Отправляются только: вход/выход моста,
 //! REMOTE_GET_CONNECT_STATUS, REMOTE_GET_MODE, REMOTE_SET_MODE 1, OTA GET_BATTERY.
 
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::*;
@@ -32,6 +35,15 @@ const GET_CONNECT: u8 = 0xe3;
 pub enum DongleKind {
     Acb,
     Adf,
+}
+
+impl DongleKind {
+    pub const fn pid_str(self) -> &'static str {
+        match self {
+            DongleKind::Acb => "046D:0ACB",
+            DongleKind::Adf => "046D:0ADF",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -155,7 +167,27 @@ fn build_holtek_frame(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_REPORT_LEN] {
     out
 }
 
-/// Путь к коллекции FFC0 донгла 0ACB (на Windows каждая TLC — отдельный путь).
+fn adf_probe_log_path() -> PathBuf {
+    std::env::temp_dir().join("g435-adf-probe.log")
+}
+
+fn log_adf_probe(line: &str) {
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(adf_probe_log_path()) {
+        let _ = writeln!(f, "{ts} {line}");
+    }
+}
+
+fn fmt_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Путь к коллекции vendor донгла (0ACB -> FFC0, 0ADF -> FF00).
 fn find_vendor_path() -> Option<(Vec<u16>, DongleKind)> {
     unsafe {
         let guid = HidD_GetHidGuid();
@@ -366,24 +398,45 @@ impl Dongle {
         Ok(None)
     }
 
+    fn write_adf_logged(&self, label: &str, frame: &[u8; ADF_REPORT_LEN]) -> Result<()> {
+        match self.write_output(frame, 500) {
+            Ok(()) => {
+                log_adf_probe(&format!("TX {label} ok len={}", frame.len()));
+                Ok(())
+            }
+            Err(e) => {
+                log_adf_probe(&format!("TX {label} err={e}"));
+                Err(e)
+            }
+        }
+    }
+
     fn read_battery_adf(&self) -> Result<u16> {
-        let send_pa = |cmd: &[u8]| -> Result<()> {
+        log_adf_probe("=== ADF probe start ===");
+        let send_pa = |label: &str, cmd: &[u8]| -> Result<()> {
             let mut pkt = Vec::with_capacity(2 + cmd.len());
             pkt.extend_from_slice(b"PA");
             pkt.extend_from_slice(cmd);
-            self.write_output(&build_holtek_frame(0x80, &pkt), 500)
+            let frame = build_holtek_frame(0x80, &pkt);
+            self.write_adf_logged(label, &frame)
         };
 
-        self.write_output(&build_holtek_frame(0x85, &[0x01]), 500)?;
-        send_pa(&[SET_MODE, 0x01])?;
-        send_pa(&[0x31])?;
+        let init_frame = build_holtek_frame(0x85, &[0x01]);
+        self.write_adf_logged("init_85", &init_frame)?;
+        send_pa("mode_on", &[SET_MODE, 0x01])?;
+        send_pa("req_bat", &[0x31])?;
 
-        let deadline = Instant::now() + Duration::from_millis(1000);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         let mut mv = None;
         let mut buf = [0u8; ADF_INPUT_LEN];
+        let mut pkt_count = 0usize;
         while Instant::now() < deadline {
-            if let Some(n) = self.read_input_into(&mut buf, 100) {
+            if let Some(n) = self.read_input_into(&mut buf, 120) {
                 let slice = &buf[..n.min(buf.len())];
+                pkt_count += 1;
+                if pkt_count <= 24 {
+                    log_adf_probe(&format!("RX#{pkt_count} n={n} hex={}", fmt_hex(slice)));
+                }
                 if let Some(pos) = slice.windows(2).position(|w| w == b"PI") {
                     let tail = &slice[pos + 2..];
                     if tail.len() >= 2 {
@@ -397,7 +450,8 @@ impl Dongle {
             }
         }
 
-        let _ = send_pa(&[SET_MODE, 0x00]);
+        let _ = send_pa("mode_off", &[SET_MODE, 0x00]);
+        log_adf_probe(&format!("ADF probe end pkts={pkt_count} mv={mv:?}"));
         mv.ok_or(Error::NoReply)
     }
 }
@@ -462,6 +516,11 @@ fn median(v: &mut [u16]) -> Option<u16> {
 /// Донгл подключён к USB (без обмена с устройством).
 pub fn dongle_present() -> bool {
     find_vendor_path().is_some()
+}
+
+/// Определённый тип подключённого донгла (`046D:0ACB` или `046D:0ADF`).
+pub fn dongle_kind() -> Option<DongleKind> {
+    find_vendor_path().map(|(_, k)| k)
 }
 
 #[cfg(test)]
