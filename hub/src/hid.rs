@@ -15,7 +15,6 @@ use windows::core::PCWSTR;
 const REPORT_ID: u8 = 6;
 const FEATURE_LEN: usize = 64;
 const INPUT_LEN: usize = 8;
-const ADF_FRAME_LEN: usize = 64;
 const ADF_REPORT_LEN: usize = 65;
 const ADF_INPUT_LEN: usize = 65;
 const ENTER_BOOTLOADER: [u8; 2] = [0x01, 0x03];
@@ -138,15 +137,29 @@ fn parse_battery(buf: &[u8]) -> Option<u16> {
     })
 }
 
-fn parse_adf_mv(slice: &[u8]) -> Option<u16> {
-    slice.windows(2).position(|w| w == b"PI").and_then(|pos| {
-        let tail = &slice[pos + 2..];
-        if tail.len() >= 2 {
-            let val = u16::from_le_bytes([tail[0], tail[1]]);
-            (2500..=4600).contains(&val).then_some(val)
-        } else {
-            None
-        }
+// Windows prepends report ID 0 to unnumbered interrupt reports; hidapi removes it.
+fn adf_payloads(report: &[u8]) -> Vec<&[u8]> {
+    let report = if report.first() == Some(&0) { &report[1..] } else { report };
+    let Some((&size, data)) = report.split_first() else { return Vec::new() };
+    let data = &data[..(size as usize).min(data.len())];
+    let mut payloads = Vec::new();
+    let mut offset = 0;
+    while offset + 10 <= data.len() && &data[offset..offset + 2] == b"PI" {
+        let len = u16::from_le_bytes([data[offset + 8], data[offset + 9]]) as usize;
+        let start = offset + 10;
+        let Some(end) = start.checked_add(len).filter(|&end| end <= data.len()) else { break };
+        payloads.push(&data[start..end]);
+        offset = end;
+    }
+    payloads
+}
+
+fn parse_adf_mv(report: &[u8], transmission: u8) -> Option<u16> {
+    adf_payloads(report).into_iter().find_map(|p| {
+        if p.len() >= 5 && p[0] == CAT_OTA && p[1] & 0x7f == transmission && p[2] == 0 {
+            let mv = u16::from_le_bytes([p[3], p[4]]);
+            (2500..=4600).contains(&mv).then_some(mv)
+        } else { None }
     })
 }
 
@@ -163,15 +176,13 @@ fn crc16_xmodem(data: &[u8]) -> u16 {
 
 fn build_holtek_frame(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_REPORT_LEN] {
     let mut out = [0u8; ADF_REPORT_LEN];
-    let frame = &mut out[1..1 + ADF_FRAME_LEN];
-    frame[0] = 0x00;
-    frame[1] = hid_cmd;
-    frame[2] = payload.len().min(frame.len() - 5) as u8;
-    let n = frame[2] as usize;
-    frame[5..5 + n].copy_from_slice(&payload[..n]);
-    let [lo, hi] = crc16_xmodem(frame).to_le_bytes();
-    frame[3] = lo;
-    frame[4] = hi;
+    out[1] = hid_cmd;
+    out[2] = payload.len().min(out.len() - 5) as u8;
+    let n = out[2] as usize;
+    out[5..5 + n].copy_from_slice(&payload[..n]);
+    let [lo, hi] = crc16_xmodem(&out).to_le_bytes();
+    out[3] = lo;
+    out[4] = hi;
     out
 }
 
@@ -404,49 +415,69 @@ impl Dongle {
         Ok(None)
     }
 
-    fn read_battery_adf_candidate(&self, caps: &HIDP_CAPS) -> Option<u16> {
-        let send_pa = |cmd: &[u8]| -> Result<()> {
-            let mut pkt = Vec::with_capacity(2 + cmd.len());
-            pkt.extend_from_slice(b"PA");
-            pkt.extend_from_slice(cmd);
-            self.write_output(&build_holtek_frame(0x80, &pkt), 500)
-        };
+    fn adf_command(&self, hid_cmd: u8, payload: &[u8], check_ack: bool) -> Result<()> {
+        self.write_output(&build_holtek_frame(hid_cmd, payload), 500)?;
+        std::thread::sleep(Duration::from_millis(10));
+        let ack = self.try_get_input_report(ADF_INPUT_LEN).ok_or(Error::NoReply)?;
+        if check_ack && ack.get(1) != Some(&b'O') {
+            return Err(Error::NoReply);
+        }
+        Ok(())
+    }
 
-        self.write_output(&build_holtek_frame(0x85, &[0x01]), 500).ok()?;
-        send_pa(&[SET_MODE, 0x01]).ok()?;
-
-        let res = (|| -> Option<u16> {
-            send_pa(&[0x31]).ok()?;
-            std::thread::sleep(Duration::from_millis(150));
-
-            let in_len = (caps.InputReportByteLength as usize).clamp(ADF_INPUT_LEN, 128);
-            let deadline = Instant::now() + Duration::from_millis(2000);
-            let mut buf = vec![0u8; in_len];
-
-            while Instant::now() < deadline {
-                if let Some(n) = self.read_input_into(&mut buf, 200)
-                    && let Some(mv) = parse_adf_mv(&buf[..n.min(buf.len())])
-                {
-                    return Some(mv);
-                }
-                if let Some(ir) = self.try_get_input_report(in_len)
-                    && let Some(mv) = parse_adf_mv(&ir)
-                {
-                    return Some(mv);
-                }
+    fn adf_wait<T>(&self, caps: &HIDP_CAPS, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+        let mut buf = vec![0u8; caps.InputReportByteLength as usize];
+        if buf.is_empty() { return None; }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(n) = self.read_input_into(&mut buf, 100)
+                && let Some(value) = parse(&buf[..n.min(buf.len())])
+            {
+                return Some(value);
             }
-            None
-        })();
+        }
+        None
+    }
 
-        let _ = send_pa(&[SET_MODE, 0x00]);
-        res
+    fn read_battery_adf_candidate(&mut self, caps: &HIDP_CAPS) -> Option<u16> {
+        self.adf_command(0x85, &[0x01], false).ok()?;
+        let send = |dev: &mut Self, category: u8, body: &[u8]| -> Option<u8> {
+            let seq = dev.seq;
+            dev.seq = dev.seq % 127 + 1;
+            let mut cmd = vec![b'P', b'A', category, seq, body.len() as u8];
+            cmd.extend_from_slice(body);
+            dev.adf_command(0x80, &cmd, true).ok()?;
+            Some(seq)
+        };
+        let get_mode = |dev: &mut Self| -> Option<u8> {
+            send(dev, CAT_WIRELESS, &[GET_MODE])?;
+            dev.adf_wait(caps, |report| adf_payloads(report).into_iter().find_map(|p| {
+                (p.len() >= 2 && p[0] == GET_MODE).then(|| p[1])
+            }))
+        };
+        let was_remote = get_mode(self)? == 1;
+        if !was_remote {
+            if send(self, CAT_WIRELESS, &[SET_MODE, 1]).is_none() || get_mode(self) != Some(1) {
+                let _ = send(self, CAT_WIRELESS, &[SET_MODE, 0]);
+                return None;
+            }
+        }
+        let result = (|| {
+            // OTA has a leading subcommand byte, but its declared length is one.
+            let seq = self.seq;
+            self.seq = self.seq % 127 + 1;
+            self.adf_command(0x80, &[b'P', b'A', CAT_OTA, seq, 1, 0, 0x31], true).ok()?;
+            self.adf_wait(caps, |report| parse_adf_mv(report, seq))
+        })();
+        if !was_remote { let _ = send(self, CAT_WIRELESS, &[SET_MODE, 0]); }
+        result
     }
 }
 
 fn read_battery_adf_candidates(candidates: &[VendorCandidate]) -> Result<u16> {
     let mut samples = Vec::with_capacity(3);
     for cand in candidates {
-        let Ok(dev) = Dongle::open_path(&cand.path, cand.kind) else {
+        let Ok(mut dev) = Dongle::open_path(&cand.path, cand.kind) else {
             continue;
         };
         for _ in 0..3 {
@@ -564,11 +595,22 @@ mod tests {
     #[test]
     fn holtek_frame_crc_roundtrip() {
         let report = build_holtek_frame(0x85, &[0x01]);
-        let mut frame = [0u8; 64];
-        frame.copy_from_slice(&report[1..]);
+        assert_eq!(&report[..6], &[0, 0x85, 1, 0x83, 0x8b, 1]);
+        let mode = build_holtek_frame(0x80, &[0x50, 0x41, 0x0e, 1, 1, 0xe0]);
+        assert_eq!(&mode[..11], &[0, 0x80, 6, 0x1c, 0x7d, 0x50, 0x41, 0x0e, 1, 1, 0xe0]);
+        let mut frame = report;
         let crc = u16::from_le_bytes([frame[3], frame[4]]);
         frame[3] = 0;
         frame[4] = 0;
         assert_eq!(crc, crc16_xmodem(&frame));
+    }
+
+    #[test]
+    fn adf_battery_matches_transaction_and_payload() {
+        let report = [0, 15, b'P', b'I', 1, 2, 0, 0, 0, 0, 5, 0, 6, 0x83, 0, 0xb8, 0x0e];
+        assert_eq!(parse_adf_mv(&report, 3), Some(3768));
+        assert_eq!(parse_adf_mv(&report[1..], 3), Some(3768));
+        assert_eq!(parse_adf_mv(&report, 4), None);
+        assert_eq!(parse_adf_mv(&report[..16], 3), None);
     }
 }
