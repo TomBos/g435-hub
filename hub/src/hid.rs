@@ -1,8 +1,6 @@
 //! HID-обмен с донглом G435 046D:0ACB (FFC0, report 6) и 046D:0ADF (FF00, Holtek bridge).
 //!
-//! Протокол из deddroid/logitech-g435-battery (MIT) и исследования endes; тот же,
-//! что в scripts/battery.py и docs/battery.md. Отправляются только: вход/выход моста,
-//! REMOTE_GET_CONNECT_STATUS, REMOTE_GET_MODE, REMOTE_SET_MODE 1, OTA GET_BATTERY.
+//! Протокол из deddroid/logitech-g435-battery (MIT) и DsGrilo/G435-Battery-app (MIT).
 
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -20,6 +18,7 @@ use windows::core::PCWSTR;
 const REPORT_ID: u8 = 6;
 const FEATURE_LEN: usize = 64;
 const INPUT_LEN: usize = 8;
+const ADF_FRAME_LEN: usize = 64;
 const ADF_REPORT_LEN: usize = 65;
 const ADF_INPUT_LEN: usize = 65;
 const ENTER_BOOTLOADER: [u8; 2] = [0x01, 0x03];
@@ -153,17 +152,22 @@ fn crc16_xmodem(data: &[u8]) -> u16 {
     crc
 }
 
-fn build_holtek_frame(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_REPORT_LEN] {
-    let mut out = [0u8; ADF_REPORT_LEN];
-    let frame = &mut out[1..];
+fn build_holtek_frame_raw(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_FRAME_LEN] {
+    let mut frame = [0u8; ADF_FRAME_LEN];
     frame[0] = 0x00;
     frame[1] = hid_cmd;
     frame[2] = payload.len().min(frame.len() - 5) as u8;
     let n = frame[2] as usize;
     frame[5..5 + n].copy_from_slice(&payload[..n]);
-    let [lo, hi] = crc16_xmodem(frame).to_le_bytes();
+    let [lo, hi] = crc16_xmodem(&frame).to_le_bytes();
     frame[3] = lo;
     frame[4] = hi;
+    frame
+}
+
+fn build_holtek_frame(hid_cmd: u8, payload: &[u8]) -> [u8; ADF_REPORT_LEN] {
+    let mut out = [0u8; ADF_REPORT_LEN];
+    out[1..].copy_from_slice(&build_holtek_frame_raw(hid_cmd, payload));
     out
 }
 
@@ -187,17 +191,27 @@ fn fmt_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Путь к коллекции vendor донгла (0ACB -> FFC0, 0ADF -> FF00).
-fn find_vendor_path() -> Option<(Vec<u16>, DongleKind)> {
+struct VendorCandidate {
+    path: Vec<u16>,
+    kind: DongleKind,
+    caps: HIDP_CAPS,
+}
+
+fn find_all_vendor_paths() -> Vec<VendorCandidate> {
+    let mut out = Vec::new();
     unsafe {
         let guid = HidD_GetHidGuid();
-        let info =
-            SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).ok()?;
-        let mut found = None;
+        let Ok(info) =
+            SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        else {
+            return out;
+        };
         let mut index = 0;
         loop {
-            let mut iface =
-                SP_DEVICE_INTERFACE_DATA { cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
+            let mut iface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
             if SetupDiEnumDeviceInterfaces(info, None, &guid, index, &mut iface).is_err() {
                 break;
             }
@@ -240,13 +254,17 @@ fn find_vendor_path() -> Option<(Vec<u16>, DongleKind)> {
             }
             let _ = CloseHandle(h);
             if ok && caps.UsagePage == expected_page {
-                found = Some((path, kind));
-                break;
+                out.push(VendorCandidate { path, kind, caps });
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(info);
-        found
     }
+    out
+}
+
+/// Путь к коллекции vendor донгла (0ACB -> FFC0, 0ADF -> FF00).
+fn find_vendor_path() -> Option<(Vec<u16>, DongleKind)> {
+    find_all_vendor_paths().into_iter().next().map(|c| (c.path, c.kind))
 }
 
 struct Dongle {
@@ -266,8 +284,7 @@ impl Drop for Dongle {
 }
 
 impl Dongle {
-    fn open() -> Result<Self> {
-        let (path, kind) = find_vendor_path().ok_or(Error::NotFound)?;
+    fn open_path(path: &[u16], kind: DongleKind) -> Result<Self> {
         unsafe {
             let handle = CreateFileW(
                 PCWSTR(path.as_ptr()),
@@ -281,6 +298,11 @@ impl Dongle {
             let event = CreateEventW(None, true, false, PCWSTR::null())?;
             Ok(Dongle { handle, event, seq: 1, kind })
         }
+    }
+
+    fn open() -> Result<Self> {
+        let (path, kind) = find_vendor_path().ok_or(Error::NotFound)?;
+        Self::open_path(&path, kind)
     }
 
     fn read_input_into(&self, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
@@ -327,6 +349,18 @@ impl Dongle {
             GetOverlappedResult(self.handle, &ov, &mut n, true)?;
         }
         Ok(())
+    }
+
+    fn try_get_input_report(&self, len: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len.max(2)];
+        let ok = unsafe { HidD_GetInputReport(self.handle, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
+        ok.then_some(buf)
+    }
+
+    fn try_get_feature(&self, len: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len.max(2)];
+        let ok = unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
+        ok.then_some(buf)
     }
 
     /// Feature-отчёт мосту, затем ACK на input endpoint (кнопки громкости пропускаются).
@@ -398,61 +432,132 @@ impl Dongle {
         Ok(None)
     }
 
-    fn write_adf_logged(&self, label: &str, frame: &[u8; ADF_REPORT_LEN]) -> Result<()> {
-        match self.write_output(frame, 500) {
-            Ok(()) => {
-                log_adf_probe(&format!("TX {label} ok len={}", frame.len()));
-                Ok(())
+    fn parse_adf_mv(slice: &[u8]) -> Option<u16> {
+        slice.windows(2).position(|w| w == b"PI").and_then(|pos| {
+            let tail = &slice[pos + 2..];
+            if tail.len() >= 2 {
+                let val = u16::from_le_bytes([tail[0], tail[1]]);
+                (2500..=4600).contains(&val).then_some(val)
+            } else {
+                None
             }
-            Err(e) => {
-                log_adf_probe(&format!("TX {label} err={e}"));
-                Err(e)
-            }
-        }
+        })
     }
 
-    fn read_battery_adf(&self) -> Result<u16> {
-        log_adf_probe("=== ADF probe start ===");
+    fn probe_adf_candidate(&self, idx: usize, caps: &HIDP_CAPS, raw_64: bool) -> Option<u16> {
+        let mode_tag = if raw_64 { "raw64" } else { "rep65" };
         let send_pa = |label: &str, cmd: &[u8]| -> Result<()> {
             let mut pkt = Vec::with_capacity(2 + cmd.len());
             pkt.extend_from_slice(b"PA");
             pkt.extend_from_slice(cmd);
-            let frame = build_holtek_frame(0x80, &pkt);
-            self.write_adf_logged(label, &frame)
+            let res = if raw_64 {
+                let frame = build_holtek_frame_raw(0x80, &pkt);
+                self.write_output(&frame, 500)
+            } else {
+                let frame = build_holtek_frame(0x80, &pkt);
+                self.write_output(&frame, 500)
+            };
+            match &res {
+                Ok(()) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX {label} ok")),
+                Err(e) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX {label} err={e}")),
+            }
+            res
         };
 
-        let init_frame = build_holtek_frame(0x85, &[0x01]);
-        self.write_adf_logged("init_85", &init_frame)?;
-        send_pa("mode_on", &[SET_MODE, 0x01])?;
-        send_pa("req_bat", &[0x31])?;
+        let init_res = if raw_64 {
+            self.write_output(&build_holtek_frame_raw(0x85, &[0x01]), 500)
+        } else {
+            self.write_output(&build_holtek_frame(0x85, &[0x01]), 500)
+        };
+        match &init_res {
+            Ok(()) => log_adf_probe(&format!("cand#{idx} {mode_tag} TX init_85 ok")),
+            Err(e) => {
+                log_adf_probe(&format!("cand#{idx} {mode_tag} TX init_85 err={e}"));
+                return None;
+            }
+        }
+        if send_pa("mode_on", &[SET_MODE, 0x01]).is_err() {
+            return None;
+        }
+        if send_pa("req_bat", &[0x31]).is_err() {
+            let _ = send_pa("mode_off", &[SET_MODE, 0x00]);
+            return None;
+        }
 
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let in_len = (caps.InputReportByteLength as usize).clamp(ADF_INPUT_LEN, 128);
+        let feat_len = caps.FeatureReportByteLength as usize;
+        let deadline = Instant::now() + Duration::from_millis(1200);
         let mut mv = None;
-        let mut buf = [0u8; ADF_INPUT_LEN];
+        let mut buf = vec![0u8; in_len];
         let mut pkt_count = 0usize;
+
         while Instant::now() < deadline {
             if let Some(n) = self.read_input_into(&mut buf, 120) {
                 let slice = &buf[..n.min(buf.len())];
                 pkt_count += 1;
                 if pkt_count <= 24 {
-                    log_adf_probe(&format!("RX#{pkt_count} n={n} hex={}", fmt_hex(slice)));
+                    log_adf_probe(&format!("cand#{idx} {mode_tag} RX#{pkt_count} n={n} hex={}", fmt_hex(slice)));
                 }
-                if let Some(pos) = slice.windows(2).position(|w| w == b"PI") {
-                    let tail = &slice[pos + 2..];
-                    if tail.len() >= 2 {
-                        let val = u16::from_le_bytes([tail[0], tail[1]]);
-                        if (2500..=4600).contains(&val) {
-                            mv = Some(val);
-                            break;
-                        }
-                    }
+                if let Some(val) = Self::parse_adf_mv(slice) {
+                    mv = Some(val);
+                    break;
+                }
+            }
+            if let Some(ir) = self.try_get_input_report(in_len)
+                && ir.iter().any(|&b| b != 0)
+            {
+                log_adf_probe(&format!("cand#{idx} {mode_tag} INREP hex={}", fmt_hex(&ir)));
+                if let Some(val) = Self::parse_adf_mv(&ir) {
+                    mv = Some(val);
+                    break;
+                }
+            }
+            if feat_len > 0
+                && let Some(fr) = self.try_get_feature(feat_len)
+                && fr.iter().any(|&b| b != 0)
+            {
+                log_adf_probe(&format!("cand#{idx} {mode_tag} FEAT hex={}", fmt_hex(&fr)));
+                if let Some(val) = Self::parse_adf_mv(&fr) {
+                    mv = Some(val);
+                    break;
                 }
             }
         }
 
         let _ = send_pa("mode_off", &[SET_MODE, 0x00]);
-        log_adf_probe(&format!("ADF probe end pkts={pkt_count} mv={mv:?}"));
-        mv.ok_or(Error::NoReply)
+        log_adf_probe(&format!("cand#{idx} {mode_tag} end pkts={pkt_count} mv={mv:?}"));
+        mv
+    }
+
+    fn read_battery_adf(&self) -> Result<u16> {
+        log_adf_probe("=== ADF probe start ===");
+        let candidates: Vec<VendorCandidate> = find_all_vendor_paths()
+            .into_iter()
+            .filter(|c| c.kind == DongleKind::Adf)
+            .collect();
+        log_adf_probe(&format!("ADF candidates={}", candidates.len()));
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            log_adf_probe(&format!(
+                "cand#{idx} page=0x{:x} usage=0x{:x} in={} out={} feat={}",
+                cand.caps.UsagePage,
+                cand.caps.Usage,
+                cand.caps.InputReportByteLength,
+                cand.caps.OutputReportByteLength,
+                cand.caps.FeatureReportByteLength
+            ));
+            let Ok(dev) = Self::open_path(&cand.path, cand.kind) else {
+                log_adf_probe(&format!("cand#{idx} open_path failed"));
+                continue;
+            };
+            if let Some(mv) = dev.probe_adf_candidate(idx, &cand.caps, true) {
+                return Ok(mv);
+            }
+            if let Some(mv) = dev.probe_adf_candidate(idx, &cand.caps, false) {
+                return Ok(mv);
+            }
+        }
+        Err(Error::NoReply)
     }
 }
 
